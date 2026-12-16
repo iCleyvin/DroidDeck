@@ -25,6 +25,17 @@ if [ -z "${DD_INSIDE:-}" ] && [ -z "${DDNATV_MOUNTINFO:-}" ] && [ -n "${DDNATV_B
   fi
   unset dd_mounts_guest dd_mounts_host dd_mounts_binds dd_mounts_bind
 fi
+# Per-device tuning without a rebuild: /root/.droiddeck-session.env holds KEY=VALUE lines that become
+# defaults for this session (a value the app already set wins). Read once, before anything decides.
+if [ -z "${DD_INSIDE:-}" ] && [ -r /root/.droiddeck-session.env ]; then
+  while IFS='=' read -r dd_env_key dd_env_value; do
+    case $dd_env_key in ''|\#*|*[!A-Za-z0-9_]*) continue ;; esac
+    [ -n "${!dd_env_key+x}" ] && continue
+    export "$dd_env_key=$dd_env_value"
+    echo "== session.env: $dd_env_key=$dd_env_value"
+  done < /root/.droiddeck-session.env
+  unset dd_env_key dd_env_value
+fi
 # A GPU that is not an Adreno (DD_RAISE_NOFILE=1): the open-files limit goes up to the hard limit
 # for the whole session tree (gamescope, Steam, games). A Mali PanVK session ran out after ten
 # minutes ("Too many open files" importing sync files and dma-bufs) and froze.
@@ -1551,6 +1562,160 @@ case $mode in
     if [ "${DD_LAUNCHER_CORES:-1}" != 0 ] && [ -n "${DD_LAUNCH_DIR:-}" ] && [ -z "${DD_DESKTOP:-}" ] \
        && [ "${DD_STEAM_UI:-}" != desktop ] && [ -x /usr/local/bin/droiddeck-launcher-cores ]; then
       /usr/local/bin/droiddeck-launcher-cores "$DD_LAUNCH_DIR/agent/focus.json" 2>&1 &
+    fi
+    # Opt-in (DD_FAST_CORES=1), for a phone with few fast cores whose scheduler leaves a game's main thread on
+    # the slow ones: TECNO LH7n (2x Cortex-A76 + 6x A55) ran Brawlhalla's main thread on cores 0-1,4, because
+    # the game had given itself that mask, at 0.95 G instructions/s against 3.24 G/s on a fast core, and its
+    # first load took three times as long. Every two seconds the busiest threads of the processes Steam started
+    # for a game, as many as there are fast cores, go onto those cores, and a mask that keeps a game thread off
+    # them is widened. A game loads before it has a window, so this does not wait for it to have focus.
+    if [ "${DD_FAST_CORES:-0}" = 1 ] && [ -z "${DD_DESKTOP:-}" ]; then
+      /usr/bin/python3 - 2>&1 <<'DD_FAST_CORES_PY' &
+import atexit, os, signal, sys, time
+from pathlib import Path
+
+POLL, BUSY, IDLE, RESCAN, RECHECK = 2.0, 0.35, 0.10, 3, 5
+# Present while a game runs, for whatever boosts the Steam UI from outside the session to stand back.
+RUNNING = Path(os.environ.get("XDG_RUNTIME_DIR") or "/run/droiddeck") / "fast-cores.game"
+PROC, CPU = Path("/proc"), Path("/sys/devices/system/cpu")
+HZ = os.sysconf("SC_CLK_TCK")
+
+
+def log(message):
+    print("droiddeck-fast-cores: " + message, flush=True)
+
+
+def parse(text):
+    cores = set()
+    for part in text.strip().split(","):
+        if part:
+            first, _, last = part.partition("-")
+            cores.update(range(int(first), int(last or first) + 1))
+    return cores
+
+
+def allowed(tid):
+    # sched_getaffinity can omit temporarily parked cores on Android.
+    with (PROC / str(tid) / "status").open() as status:
+        for line in status:
+            if line.startswith("Cpus_allowed_list:"):
+                return parse(line.split(":", 1)[1])
+    raise OSError("no Cpus_allowed_list")
+
+
+def fields(path):
+    return path.read_text().rsplit(")", 1)[1].split()
+
+
+class Games:
+    """The processes Steam started for a game: they inherit SteamGameId from its launch wrapper."""
+
+    def __init__(self):
+        self.known = {}
+        self.turn = 0
+
+    def pids(self):
+        # Every process is read again only each RESCAN polls; between them, the games already found.
+        self.turn += 1
+        if self.turn % RESCAN != 1:
+            return [pid for (pid, _), game in self.known.items() if game]
+        seen = {}
+        for name in os.listdir(PROC):
+            if not name.isdigit():
+                continue
+            try:
+                born = fields(PROC / name / "stat")[19]
+                key = (int(name), born)
+                game = self.known.get(key)
+                if game is None:
+                    game = b"\0SteamGameId=" in b"\0" + (PROC / name / "environ").read_bytes()
+                seen[key] = game
+            except (OSError, IndexError):
+                continue
+        self.known = seen
+        return [pid for (pid, _), game in seen.items() if game]
+
+
+def ticks(pids):
+    used = {}
+    for pid in pids:
+        try:
+            tids = os.listdir(PROC / str(pid) / "task")
+        except OSError:
+            continue
+        for tid in tids:
+            try:
+                stat = fields(PROC / str(pid) / "task" / tid / "stat")
+                used[int(tid)] = int(stat[11]) + int(stat[12])
+            except (OSError, ValueError, IndexError):
+                continue
+    return used
+
+
+def put(tid, cores):
+    try:
+        os.sched_setaffinity(tid, cores)
+        return True
+    except OSError:
+        return False
+
+
+def main():
+    every = parse((CPU / "online").read_text())
+    speed = {core: int((CPU / f"cpu{core}/cpu_capacity").read_text()) for core in every}
+    fast = {core for core in every if speed[core] == max(speed.values())}
+    if not fast or fast == every:
+        return 0
+    log("fast cores %s of %d" % (",".join(map(str, sorted(fast))), len(every)))
+    games, before, at, pinned, widened, checked, turn = Games(), {}, time.monotonic(), set(), 0, set(), 0
+
+    def leave(*_):
+        RUNNING.unlink(missing_ok=True)
+        if _:
+            sys.exit(0)
+
+    atexit.register(leave)
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, leave)
+    leave()
+    while True:
+        time.sleep(POLL)
+        turn += 1
+        now, clock = ticks(games.pids()), time.monotonic()
+        if bool(now) != RUNNING.exists():
+            RUNNING.touch() if now else leave()
+        if turn % RECHECK == 0:
+            checked.clear()
+        checked.intersection_update(now)
+        share = {tid: (now[tid] - before[tid]) / HZ / (clock - at) for tid in now if tid in before}
+        before, at = now, clock
+        pinned.intersection_update(now)
+        for tid in now:
+            if tid in pinned or tid in checked:
+                continue
+            checked.add(tid)
+            try:
+                if not allowed(tid) & fast and put(tid, every):
+                    widened += 1
+                    if widened & (widened - 1) == 0:
+                        log("a game thread's own mask kept it off the fast cores; widened (x%d)" % widened)
+            except OSError:
+                continue
+        ranked = sorted(share, key=share.get, reverse=True)
+        chosen = {tid for tid in ranked[:len(fast)] if share[tid] >= (IDLE if tid in pinned else BUSY)}
+        for tid in pinned - chosen:
+            put(tid, every)
+        for tid in chosen - pinned:
+            if put(tid, fast):
+                log("thread %d on the fast cores (%.0f%% of a core)" % (tid, 100 * share[tid]))
+            else:
+                chosen.discard(tid)
+        pinned.clear()
+        pinned.update(chosen)
+
+
+sys.exit(main())
+DD_FAST_CORES_PY
     fi
     if [ "${DD_PACE_CORES:-1}" != 0 ] && [ -n "${DROIDDECK_HUD_FRAMES:-}" ] && [ -z "${DD_DESKTOP:-}" ] \
        && [ -x /usr/local/bin/droiddeck-pace-cores ]; then
