@@ -1,5 +1,30 @@
 #!/bin/bash
 set -u
+# The hook asks the kernel which Android mount a path is on by reading /proc/self/mountinfo, once
+# for each mount a program touches outside the app's own data, in every program. That is cheap
+# where the table has a few hundred lines. On a rooted phone whose root solution mounts the files
+# of a system directory one by one (TECNO LH7n, Magisk with Zygisk: 1713 lines) one read took
+# 76 ms idle and about a second during session start, and reaching Steam's sign-in took ten minutes.
+# The session's programs read a copy in a file instead (DDNATV_MOUNTINFO), which the kernel does
+# not have to format again for each of them.
+if [ -z "${DD_INSIDE:-}" ] && [ -z "${DDNATV_MOUNTINFO:-}" ] && [ -n "${DDNATV_BINDS:-}" ]; then
+  dd_mounts_guest=${XDG_RUNTIME_DIR:-/run/droiddeck}
+  dd_mounts_host=
+  IFS='|' read -r -a dd_mounts_binds <<<"$DDNATV_BINDS"
+  for dd_mounts_bind in "${dd_mounts_binds[@]}"; do
+    [ "${dd_mounts_bind##*:}" = "$dd_mounts_guest" ] && dd_mounts_host=${dd_mounts_bind%:*}
+  done
+  if [ -n "$dd_mounts_host" ] && [ "${dd_mounts_host#/}" != "$dd_mounts_host" ] \
+     && cat /proc/self/mountinfo > "$dd_mounts_guest/.mountinfo.$$" 2>/dev/null \
+     && [ -s "$dd_mounts_guest/.mountinfo.$$" ] \
+     && mv -f "$dd_mounts_guest/.mountinfo.$$" "$dd_mounts_guest/mountinfo"; then
+    export DDNATV_MOUNTINFO=$dd_mounts_host/mountinfo
+    echo "== mounts: $(wc -l < "$dd_mounts_guest/mountinfo") lines, read from a copy ($DDNATV_MOUNTINFO)"
+  else
+    rm -f "$dd_mounts_guest/.mountinfo.$$"
+  fi
+  unset dd_mounts_guest dd_mounts_host dd_mounts_binds dd_mounts_bind
+fi
 # A GPU that is not an Adreno (DD_RAISE_NOFILE=1): the open-files limit goes up to the hard limit
 # for the whole session tree (gamescope, Steam, games). A Mali PanVK session ran out after ten
 # minutes ("Too many open files" importing sync files and dma-bufs) and froze.
